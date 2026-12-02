@@ -47,4 +47,6 @@ WebGL が有効なブラウザで `http://localhost:8000/` を開きます。な
 
 - `index.html` と `style.css` は、左側の操作パネルと右側の 3D ビューアを構成します。
 - `main.js` は、入力と操作状態の管理、Plotly.js 2.35.2 によるプレビュー描画、カメラ操作、ファイル保存を担当します。
-- `worker.js` は、Web Worker 上の Pyodide 0.29.5 で build123d 0.11.0 と Plotly 5.24.1 を実行します。必要に応じて FontTools と Skia PathKit で文字輪郭を修復し、生成した CAD 形状からプレビュー用のメッシュと STL／STEP データを作成します。Pyodide のバージョンは、OCP.wasm が配布する Python 3.13 用の CAD wheel に合わせています。
+- `worker.js` は、Web Worker 上で Pyodide 0.29.5 を初期化し、Python ファイルを読み込みます。Pyodide のバージョンは、OCP.wasm が配布する Python 3.13 用の CAD wheel に合わせています。
+- `dependencies.py` は、build123d 0.11.0 や Plotly 5.24.1 などの Python パッケージをインストールします。
+- `glyph_model.py` は、必要に応じて FontTools と Skia PathKit で文字輪郭を修復し、生成した CAD 形状からプレビュー用のメッシュと STL／STEP データを作成します。
