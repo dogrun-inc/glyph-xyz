@@ -6,9 +6,10 @@ const { runInNewContext } = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../worker.js'), 'utf8');
 
-async function startWorker(generate, { loadError, initPathKit } = {}) {
+async function startWorker(generate, { loadError, initPathKit, installError } = {}) {
   const messages = [];
   const calls = [];
+  const initialization = [];
   const files = new Map();
   let destroyed = 0;
   let handleMessage;
@@ -20,7 +21,7 @@ async function startWorker(generate, { loadError, initPathKit } = {}) {
     registerJsModule: (name, module) => {
       if (name === 'glyph_outlines') outlines = module;
     },
-    runPythonAsync: async () => {},
+    runPythonAsync: async (source) => { initialization.push(source); },
     FS: {
       mkdir: () => {},
       writeFile: (path, data) => files.set(path, data),
@@ -33,6 +34,12 @@ async function startWorker(generate, { loadError, initPathKit } = {}) {
     },
     globals: {
       get: (name) => {
+        if (name === 'install_build123d' || name === 'install_plotly') {
+          return Object.assign(async () => {
+            initialization.push(name);
+            if (name === 'install_build123d' && installError) throw installError;
+          }, { destroy: () => { initialization.push(`destroy ${name}`); } });
+        }
         assert.equal(name, 'generate_figure');
         return Object.assign(async (...args) => {
           calls.push(args);
@@ -58,10 +65,13 @@ async function startWorker(generate, { loadError, initPathKit } = {}) {
       if (loadError) throw loadError;
       return runtime;
     },
-    fetch: async () => ({ ok: true, text: async () => '' }),
+    fetch: async (path) => ({
+      ok: true,
+      text: async () => readFileSync(join(__dirname, '..', path), 'utf8'),
+    }),
   }, { filename: 'worker.js' });
   return {
-    status: await ready, messages, calls, files, outlines,
+    status: await ready, messages, calls, files, outlines, initialization,
     get destroyed() { return destroyed; },
     send: (overrides = {}) => handleMessage({
       data: {
@@ -166,6 +176,22 @@ test('Worker reports initialization failure', { timeout: 3000 }, async () => {
   const worker = await startWorker(createExports, { loadError: new Error('runtime unavailable') });
   assert.equal(worker.status.status, 'error');
   assert.match(worker.status.message, /runtime unavailable/);
+});
+
+test('Worker loads Python sources and awaits dependency installers in order', { timeout: 3000 }, async () => {
+  const worker = await startWorker(createExports);
+  assert.equal(worker.status.status, 'ready');
+  assert.deepEqual(worker.initialization, [
+    readFileSync(join(__dirname, '../dependencies.py'), 'utf8'),
+    'install_build123d', 'destroy install_build123d',
+    'install_plotly', 'destroy install_plotly',
+    readFileSync(join(__dirname, '../glyph_model.py'), 'utf8'),
+  ]);
+
+  const failed = await startWorker(createExports, { installError: new Error('wheel unavailable') });
+  assert.equal(failed.status.status, 'error');
+  assert.match(failed.status.message, /wheel unavailable/);
+  assert.deepEqual(failed.initialization.slice(1), ['install_build123d', 'destroy install_build123d']);
 });
 
 test('Outline repair retries PathKit initialization and releases paths after success or failure', { timeout: 3000 }, async () => {

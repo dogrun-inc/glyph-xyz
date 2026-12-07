@@ -30,6 +30,15 @@ async function loadPythonSource(runtime, path) {
   await runtime.runPythonAsync(await response.text());
 }
 
+async function installDependency(runtime, functionName) {
+  const install = runtime.globals.get(functionName);
+  try {
+    await install();
+  } finally {
+    install.destroy();
+  }
+}
+
 async function initializePyodide() {
   try {
     self.postMessage({ type: 'status', status: 'loading', message: 'Pyodide を読み込み中...' });
@@ -41,10 +50,10 @@ async function initializePyodide() {
 
     self.postMessage({ type: 'status', status: 'loading', message: 'build123d をインストール中...' });
     await loadPythonSource(runtime, './dependencies.py');
-    await runtime.runPythonAsync('await install_build123d()');
+    await installDependency(runtime, 'install_build123d');
 
     self.postMessage({ type: 'status', status: 'loading', message: 'plotly をインストール中...' });
-    await runtime.runPythonAsync('await install_plotly()');
+    await installDependency(runtime, 'install_plotly');
     await loadPythonSource(runtime, './glyph_model.py');
     runtime.FS.mkdir('/fonts');
     pyodide = runtime;
