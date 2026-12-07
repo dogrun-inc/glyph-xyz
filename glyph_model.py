@@ -1,3 +1,5 @@
+"""文字の輪郭から CAD 立体を生成し、プレビューと出力ファイルを作る。"""
+
 import json
 from io import StringIO
 
@@ -14,6 +16,22 @@ from fontTools.ttLib import TTFont
 from glyph_outlines import simplifyGlyphOutline
 
 async def repair_glyphs(chars, font_path, size):
+    """重複を除去したグリフ輪郭からスケッチを作る。
+
+    固定 TrueType フォントでは修復した輪郭を一時フォントに保存する。
+    その他のフォントでは修復した SVG パスを直接読み込む。
+
+    Args:
+        chars (Sequence[str]): スケッチを作る文字。各要素は 1 文字。
+        font_path (str): 入力フォントのファイルパス。
+        size (float): 一時フォントからテキストを作成する際のサイズ（mm）。
+
+    Returns:
+        list[Sketch]: 入力と同じ順序のスケッチ。
+
+    Raises:
+        ValueError: 指定した文字がフォントに含まれていない場合。
+    """
     with TTFont(font_path) as font:
         cmap = font.getBestCmap() or {}
         glyphs = font.getGlyphSet()
@@ -54,9 +72,33 @@ async def repair_glyphs(chars, font_path, size):
     )) for char in chars]
 
 def text_sketch(char, size, font_path):
+    """指定したフォントで中央揃えの文字スケッチを作る。
+
+    Args:
+        char (str): スケッチを作る 1 文字。
+        size (float): フォントサイズ（mm）。
+        font_path (str): 使用するフォントのファイルパス。
+
+    Returns:
+        Text: build123d の文字スケッチ。
+    """
     return Text(char, font_size=size, font_path=font_path, align=(Align.CENTER, Align.CENTER))
 
 def glyph_prism(char, size, txt, plane):
+    """文字の輪郭を正規化し、指定平面の両側に押し出す。
+
+    Args:
+        char (str): エラーメッセージに表示する文字。
+        size (float): 正規化後の輪郭の幅と高さ（mm）。
+        txt (Sketch): 押し出す文字のスケッチ。
+        plane (Plane): 正規化したスケッチを配置する平面。
+
+    Returns:
+        Part: 指定平面から両側にそれぞれ基準サイズの 0.6 倍押し出した形状。
+
+    Raises:
+        ValueError: 輪郭や押し出し結果が無効、または輪郭に幅か高さがない場合。
+    """
     if not txt.faces() or not txt.is_valid:
         raise ValueError(f"文字「{char}」の有効な輪郭を生成できませんでした。")
     bbox = txt.bounding_box()
@@ -74,6 +116,26 @@ def glyph_prism(char, size, txt, plane):
     return prism
 
 async def generate_figure(size, x_char, y_char, z_char, font_path, stl_path, step_path):
+    """三方向の文字形状の共通部分を求め、STL と STEP に書き出す。
+
+    Args:
+        size (float): 各文字の輪郭を正規化する基準サイズ（mm）。
+        x_char (str): X 軸方向から見える文字。
+        y_char (str): Y 軸方向から見える文字。
+        z_char (str): Z 軸方向から見える文字。
+        font_path (str): 使用するフォントのファイルパス。
+        stl_path (str): STL の出力先。
+        step_path (str): STEP の出力先。
+
+    Returns:
+        str: プレビュー図の JSON 文字列を `figureJson`、ソリッド数を
+        `solidsCount` に格納した JSON。共通部分が空の場合は
+        `error` にメッセージを格納した JSON。
+
+    Raises:
+        ValueError: 文字がフォントにないか、有効な押し出し形状を作れない場合。
+        RuntimeError: STL または STEP の書き出しに失敗した場合。
+    """
     chars = (x_char, y_char, z_char)
     with TTFont(font_path) as font:
         cmap = font.getBestCmap() or {}
