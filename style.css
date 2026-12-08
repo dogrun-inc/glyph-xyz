@@ -14,11 +14,15 @@ body {
 }
 
 .controls {
+  display: flex;
+  flex-direction: column;
   padding: 24px;
   overflow: auto;
   background: #fff;
   border-right: 1px solid #d5deea;
 }
+
+.controls > * { flex-shrink: 0; }
 
 h1 { margin: 0 0 24px; }
 
@@ -30,6 +34,18 @@ h1 { margin: 0 0 24px; }
 .axes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .exports { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .controls > label { display: block; margin-top: 16px; }
+
+.creator-credit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 24px;
+  font-size: 0.9rem;
+}
+
+.creator-credit img { display: block; }
 
 input, button {
   font: inherit;
