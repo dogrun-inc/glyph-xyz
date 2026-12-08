@@ -1,3 +1,42 @@
+/**
+ * @typedef {object} FontSource
+ * @property {ArrayBuffer} fontBuffer Worker へ転送するフォントデータ。
+ * @property {'default' | 'ttf' | 'otf'} fontKind 既定フォントまたは選択ファイルの形式。
+ */
+
+/**
+ * @typedef {object} GenerationRequest
+ * @property {'generate'} type メッセージ種別。
+ * @property {FontSource & {size: number, glyphs: string[]}} payload 基準サイズ（mm）、X・Y・Z 順の入力文字列、フォント。
+ */
+
+/**
+ * @typedef {object} GenerationResult
+ * @property {'result'} type メッセージ種別。
+ * @property {string} figureJson Plotly プレビューの JSON。
+ * @property {number} solidsCount 生成したソリッドの数。
+ * @property {string[]} chars 生成に使用した文字。X・Y・Z 軸の順。
+ * @property {number} size 基準サイズ（mm）。
+ * @property {Uint8Array} stlData STL のバイト列。
+ * @property {Uint8Array} stepData STEP のバイト列。
+ */
+
+/**
+ * @typedef {object} WorkerStatus
+ * @property {'status'} type メッセージ種別。
+ * @property {'loading' | 'ready' | 'error'} status 初期化の状態。
+ * @property {string} message 画面に表示するメッセージ。
+ */
+
+/**
+ * @typedef {object} GenerationError
+ * @property {'error'} type メッセージ種別。
+ * @property {string} message 画面に表示する生成エラー。
+ */
+
+/** @typedef {Awaited<ReturnType<typeof loadPyodide>>} PyodideRuntime */
+
+/** @type {PyodideRuntime | undefined} 初期化が完了した Python ランタイム。 */
 let pyodide;
 let pathKitReady;
 let generating = false;
@@ -5,6 +44,12 @@ const pathKitUrl = 'https://cdn.jsdelivr.net/npm/pathkit-wasm@1.0.0/bin/';
 const stlPath = '/tmp/model.stl';
 const stepPath = '/tmp/model.step';
 
+/**
+ * PathKit を必要に応じて初期化し、グリフ輪郭の重複を解消する。
+ * @param {string} svgPath SVG の path 要素の d 属性値。
+ * @returns {Promise<string>} 修復した輪郭の SVG パスデータ。
+ * @throws {Error} PathKit の初期化、パスの読み込み、または輪郭の修復に失敗した場合。
+ */
 async function simplifyGlyphOutline(svgPath) {
   pathKitReady ??= Promise.resolve().then(() => {
     importScripts(pathKitUrl + 'pathkit.js');
@@ -24,6 +69,39 @@ async function simplifyGlyphOutline(svgPath) {
   }
 }
 
+/**
+ * Python ソースを取得し、ランタイムで実行する。
+ * @param {PyodideRuntime} runtime ソースを実行するランタイム。
+ * @param {string} path Worker から取得する Python ファイルの URL。
+ * @returns {Promise<void>}
+ * @throws {Error} ソースの取得または実行に失敗した場合。
+ */
+async function loadPythonSource(runtime, path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(`${path} を読み込めませんでした (HTTP ${response.status})。`);
+  await runtime.runPythonAsync(await response.text());
+}
+
+/**
+ * Python のインストーラーを呼び出し、完了後に関数プロキシを解放する。
+ * @param {PyodideRuntime} runtime インストーラーを読み込み済みのランタイム。
+ * @param {string} functionName Python のグローバル名前空間にある非同期関数名。
+ * @returns {Promise<void>}
+ * @throws {Error} インストーラーの取得または実行に失敗した場合。
+ */
+async function installDependency(runtime, functionName) {
+  const install = runtime.globals.get(functionName);
+  try {
+    await install();
+  } finally {
+    install.destroy();
+  }
+}
+
+/**
+ * Python ランタイムと CAD の依存関係を初期化し、進捗と成否をメインスレッドへ通知する。
+ * @returns {Promise<void>}
+ */
 async function initializePyodide() {
   try {
     self.postMessage({ type: 'status', status: 'loading', message: 'Pyodide を読み込み中...' });
@@ -34,151 +112,12 @@ async function initializePyodide() {
     runtime.registerJsModule('glyph_outlines', { simplifyGlyphOutline });
 
     self.postMessage({ type: 'status', status: 'loading', message: 'build123d をインストール中...' });
-    await runtime.runPythonAsync(`
-import micropip
-
-micropip.set_index_urls([
-    "https://yeicor.github.io/OCP.wasm",
-    "https://pypi.org/simple",
-])
-
-await micropip.install("lib3mf==2.4.1")
-micropip.add_mock_package(
-    "py-lib3mf", "2.4.1", modules={"py_lib3mf": "from lib3mf import *"}
-)
-await micropip.install(["build123d==0.11.0", "sqlite3"])
-from build123d import Align, Plane, Sketch, Text, extrude, import_svg, scale
-from build123d import export_step, export_stl
-`);
+    await loadPythonSource(runtime, './dependencies.py');
+    await installDependency(runtime, 'install_build123d');
 
     self.postMessage({ type: 'status', status: 'loading', message: 'plotly をインストール中...' });
-    await runtime.runPythonAsync(`
-await micropip.install("plotly==5.24.1")
-import json
-from io import StringIO
-import plotly.graph_objects as go
-from fontTools.pens.areaPen import AreaPen
-from fontTools.pens.cu2quPen import Cu2QuPen
-from fontTools.pens.reverseContourPen import ReverseContourPen
-from fontTools.pens.svgPathPen import SVGPathPen
-from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.svgLib.path import parse_path
-from fontTools.ttLib import TTFont
-from glyph_outlines import simplifyGlyphOutline
-
-async def repair_glyphs(chars, font_path, size):
-    with TTFont(font_path) as font:
-        cmap = font.getBestCmap() or {}
-        glyphs = font.getGlyphSet()
-        paths = {}
-        original_areas = {}
-        for char in dict.fromkeys(chars):
-            glyph_name = cmap.get(ord(char))
-            if glyph_name is None:
-                raise ValueError(f"フォントに文字「{char}」が含まれていません。")
-            pen = SVGPathPen(glyphs)
-            glyphs[glyph_name].draw(pen)
-            outline = pen.getCommands()
-            area = AreaPen()
-            parse_path(outline, area)
-            original_areas[char] = area.value
-            paths[char] = await simplifyGlyphOutline(outline)
-
-        if "glyf" in font and "fvar" not in font:
-            for char, path in paths.items():
-                pen = TTGlyphPen(None)
-                area = AreaPen()
-                parse_path(path, area)
-                target = ReverseContourPen(pen) if area.value * original_areas[char] < 0 else pen
-                parse_path(path, Cu2QuPen(target, max_err=1.0))
-                glyph_name = cmap[ord(char)]
-                glyph = pen.glyph()
-                glyph.recalcBounds(font["glyf"])
-                font["glyf"][glyph_name] = glyph
-                width, _ = font["hmtx"][glyph_name]
-                font["hmtx"][glyph_name] = width, glyph.xMin
-            repaired_path = "/fonts/repaired.ttf"
-            font.save(repaired_path)
-            return [text_sketch(char, size, repaired_path) for char in chars]
-
-    return [Sketch(import_svg(
-        StringIO(f'<svg xmlns="http://www.w3.org/2000/svg"><path d="{paths[char]}"/></svg>'),
-        flip_y=False, align=None,
-    )) for char in chars]
-
-def text_sketch(char, size, font_path):
-    return Text(char, font_size=size, font_path=font_path, align=(Align.CENTER, Align.CENTER))
-
-def glyph_prism(char, size, txt, plane):
-    if not txt.faces() or not txt.is_valid:
-        raise ValueError(f"文字「{char}」の有効な輪郭を生成できませんでした。")
-    bbox = txt.bounding_box()
-    if bbox.size.X <= 0 or bbox.size.Y <= 0:
-        raise ValueError(f"文字「{char}」の輪郭に幅または高さがありません。")
-    centered = txt.translate(-bbox.center())
-    normalized = scale(
-        centered, by=(size / bbox.size.X, size / bbox.size.Y, 1.0), about=(0, 0, 0)
-    )
-    if not normalized.is_valid:
-        raise ValueError(f"文字「{char}」の輪郭を正規化できませんでした。")
-    prism = extrude(plane * normalized, amount=size * 0.6, both=True)
-    if not prism.solids() or not prism.is_valid:
-        raise ValueError(f"文字「{char}」を押し出して有効な立体を生成できませんでした。")
-    return prism
-
-async def generate_figure(size, x_char, y_char, z_char, font_path, stl_path, step_path):
-    chars = (x_char, y_char, z_char)
-    with TTFont(font_path) as font:
-        cmap = font.getBestCmap() or {}
-        for char in dict.fromkeys(chars):
-            if cmap.get(ord(char)) is None:
-                raise ValueError(f"フォントに文字「{char}」が含まれていません。")
-    sketches = [text_sketch(char, size, font_path) for char in chars]
-    if any(not sketch.is_valid for sketch in sketches if sketch.faces()):
-        # Other glyphs in the same font can have overlapping faces that each pass is_valid.
-        sketches = await repair_glyphs(chars, font_path, size)
-    prism_x, prism_y, prism_z = [
-        glyph_prism(char, size, sketch, plane)
-        for char, sketch, plane in zip(chars, sketches, (Plane.YZ, Plane.XZ, Plane.XY))
-    ]
-    xy = prism_x & prism_y
-    result = xy & prism_z if xy and xy.solids() else None
-    solids_count = len(result.solids()) if result else 0
-    if solids_count == 0:
-        return json.dumps({"error": "共通部分が存在しないため立体を生成できませんでした"})
-
-    verts, triangles = result.tessellate(tolerance=0.1)
-    x, y, z = zip(*(tuple(vertex) for vertex in verts))
-    i, j, k = zip(*triangles)
-    fig = go.Figure(go.Mesh3d(
-        x=x, y=y, z=z, i=i, j=j, k=k,
-        color="#4684cf", flatshading=True, hoverinfo="skip",
-        lighting=dict(ambient=0.6, diffuse=0.8, specular=0.15, roughness=0.8, fresnel=0.05),
-    ))
-    fig.update_layout(
-        scene=dict(
-            aspectmode="data",
-            camera=dict(projection=dict(type="orthographic")),
-            xaxis_title="X (mm)",
-            yaxis_title="Y (mm)",
-            zaxis_title="Z (mm)",
-        ),
-        uirevision="constant",
-        margin=dict(l=0, r=0, t=0, b=0),
-        paper_bgcolor="#eef2f7",
-        template=None,
-    )
-    for format_name, export, path in (
-        ("STL", export_stl, stl_path),
-        ("STEP", export_step, step_path),
-    ):
-        try:
-            if not export(result, path):
-                raise RuntimeError("ファイルを書き込めませんでした。")
-        except Exception as error:
-            raise RuntimeError(f"{format_name} の書き出しに失敗しました: {error}") from error
-    return json.dumps({"figureJson": fig.to_json(), "solidsCount": solids_count})
-`);
+    await installDependency(runtime, 'install_plotly');
+    await loadPythonSource(runtime, './glyph_model.py');
     runtime.FS.mkdir('/fonts');
     pyodide = runtime;
     self.postMessage({ type: 'status', status: 'ready', message: '準備完了。立体を生成できます。' });
@@ -189,7 +128,12 @@ async def generate_figure(size, x_char, y_char, z_char, font_path, stl_path, ste
   }
 }
 
-self.addEventListener('message', async ({ data }) => {
+self.addEventListener('message', /**
+ * 生成要求を処理し、プレビューと出力データまたはエラーを返す。
+ * 生成中に届いた要求は無視し、処理後に一時出力を削除する。
+ * @param {MessageEvent<GenerationRequest>} event メインスレッドからの生成要求。
+ * @returns {Promise<void>}
+ */ async ({ data }) => {
   if (data.type !== 'generate' || generating) return;
 
   generating = true;

@@ -11,7 +11,17 @@ const sizeInput = document.querySelector('#size');
 const projectionButton = document.querySelector('#projection');
 const viewButtons = document.querySelectorAll('[data-view]');
 
+/**
+ * Plotly に渡す 3D 図のデータとレイアウト。
+ * @typedef {object} PreviewFigure
+ * @property {object[]} data 描画するトレース。
+ * @property {object} layout 図全体のレイアウト。
+ * @property {object} layout.scene 3D シーンの設定。
+ * @property {object} [layout.scene.camera] 初期カメラの設定。
+ */
+
 const zUp = { x: 0, y: 0, z: 1 };
+/** @type {Record<string, {eye: typeof zUp, up: typeof zUp}>} 軸方向と斜め方向のカメラ設定。 */
 const views = {
   x: { eye: { x: 2, y: 0, z: 0 }, up: zUp },
   y: { eye: { x: 0, y: -2, z: 0 }, up: zUp },
@@ -19,11 +29,16 @@ const views = {
   iso: { eye: { x: 1.25, y: 1.25, z: 1.25 }, up: zUp },
 };
 
+/** @type {'orthographic' | 'perspective'} ユーザーが選択した投影方式。 */
 let projection = 'orthographic';
 let stlData;
 let stepData;
 let exportName;
 
+/**
+ * 生成結果をダウンロード用に保持し、出力がある形式のボタンを有効にする。
+ * @param {GenerationResult} [result] 省略すると保持している出力とファイル名を消去する。
+ */
 function setExportData(result) {
   stlData = result?.stlData;
   stepData = result?.stepData;
@@ -32,6 +47,12 @@ function setExportData(result) {
   stepButton.disabled = !stepData?.byteLength;
 }
 
+/**
+ * 保持している生成時のファイル名でダウンロードを開始し、一時 URL を後で解放する。
+ * @param {Uint8Array | undefined} data 書き出すバイト列。空の場合は何もしない。
+ * @param {'stl' | 'step'} extension ファイルの拡張子。
+ * @param {string} type Blob に設定する MIME タイプ。
+ */
 function downloadExport(data, extension, type) {
   if (!data?.byteLength) return;
 
@@ -52,6 +73,11 @@ stlButton.addEventListener('click', () => downloadExport(stlData, 'stl', 'applic
 stepButton.addEventListener('click', () => downloadExport(stepData, 'step', 'application/step'));
 setExportData();
 
+/**
+ * 現在の視点と投影方式を引き継いでプレビューを描画する。
+ * @param {PreviewFigure} figure 描画する図。
+ * @returns {Promise<HTMLElement>} 更新された Plotly の描画要素。
+ */
 function renderFigure({ data, layout }) {
   const scene = layout.scene;
   const camera = viewer.layout?.scene?.camera ?? scene.camera;
@@ -61,6 +87,10 @@ function renderFigure({ data, layout }) {
   }, { responsive: true });
 }
 
+/**
+ * 生成前に表示する、一辺 30 mm の立方体の図を作る。
+ * @returns {PreviewFigure} 初期プレビューの図。
+ */
 function createPreviewFigure() {
   return {
     data: [{
@@ -91,6 +121,10 @@ function createPreviewFigure() {
   };
 }
 
+/**
+ * 初期プレビューを描画し、表示できた場合にカメラ操作を有効にする。
+ * @returns {Promise<boolean>} 初期描画の成否。
+ */
 async function initializeViewer() {
   try {
     await renderFigure(createPreviewFigure());
@@ -101,7 +135,7 @@ async function initializeViewer() {
   }
 
   projectionButton.disabled = false;
-  projectionButton.addEventListener('click', async () => {
+  projectionButton.addEventListener('click', /** 平行投影と透視投影を切り替える。 */ async () => {
     const next = projection === 'orthographic' ? 'perspective' : 'orthographic';
     projectionButton.disabled = true;
     try {
@@ -115,7 +149,7 @@ async function initializeViewer() {
 
   for (const button of viewButtons) {
     button.disabled = false;
-    button.addEventListener('click', () => {
+    button.addEventListener('click', /** 指定の視点に移動し、カメラの中心を原点に戻す。 */ () => {
       const { eye, up } = views[button.dataset.view];
       return Plotly.relayout('viewer', {
         'scene.camera.eye': eye,
@@ -127,11 +161,21 @@ async function initializeViewer() {
   return true;
 }
 
+/**
+ * 生成ボタンとフォント入力をまとめてロックまたは解除する。
+ * @param {boolean} locked 操作を無効にする場合は true。
+ */
 function setGenerationLocked(locked) {
   generateButton.disabled = locked;
   fontInput.disabled = locked;
 }
 
+/**
+ * 選択した TTF・OTF ファイル、または既定のフォントを読み込む。
+ * @param {File} [file] 選択したフォント。省略時は同梱の既定フォントを使う。
+ * @returns {Promise<FontSource>} Worker へ転送するフォントデータと種別。
+ * @throws {Error} 選択ファイルの形式が未対応か、フォントを読み込めない場合。
+ */
 async function readFont(file) {
   if (file) {
     const extension = file.name.split('.').pop().toLowerCase();
@@ -156,10 +200,17 @@ async function readFont(file) {
 const viewerReady = initializeViewer();
 let worker = null;
 
+/**
+ * CAD Worker を起動し、状態通知・生成結果・エラーを画面に反映する。
+ */
 function initializeWorker() {
   setGenerationLocked(true);
   statusBox.textContent = 'Pyodide を読み込み中...';
 
+  /**
+   * Worker を終了し、エラーを表示して起動を再試行できる状態に戻す。
+   * @param {string} message 画面に表示するエラー内容。
+   */
   function failWorker(message) {
     setExportData();
     worker?.terminate();
@@ -176,11 +227,15 @@ function initializeWorker() {
   }
 
   const activeWorker = worker;
-  activeWorker.addEventListener('error', (event) => {
+  activeWorker.addEventListener('error', /** 動作中の Worker の実行エラーを処理する。 */ (event) => {
     if (worker === activeWorker) failWorker(`Worker の実行に失敗しました。 ${event.message}`);
   });
 
-  activeWorker.addEventListener('message', async ({ data }) => {
+  activeWorker.addEventListener('message', /**
+   * 動作中の Worker からの通知を受け取り、表示と操作状態を更新する。
+   * @param {MessageEvent<WorkerStatus | GenerationResult | GenerationError>} event Worker からの通知。
+   * @returns {Promise<void>}
+   */ async ({ data }) => {
     if (worker !== activeWorker) return;
     if (data.type === 'status') {
       if (data.status === 'error') {
@@ -225,7 +280,10 @@ function initializeWorker() {
   });
 }
 
-generateButton.addEventListener('click', async () => {
+generateButton.addEventListener('click', /**
+ * 入力を検証し、フォントデータを転送して生成を依頼する。Worker がなければ起動を再試行する。
+ * @returns {Promise<void>}
+ */ async () => {
   if (generateButton.disabled || !sizeInput.reportValidity()) return;
   if (!worker) {
     initializeWorker();
